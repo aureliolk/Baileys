@@ -1015,13 +1015,95 @@ export const makeSocket = (config: SocketConfig) => {
 		void end(new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }))
 	})
 
+	// The server only delivers the offline queue in requested batches and holds live messages until
+	// <ib><offline> arrives. Keep requesting batches until then; if the cap is hit, reconnect instead
+	// of staying silent (devlikeapro/waha#2349, WhiskeySockets/Baileys#2810).
+	const OFFLINE_BATCH_INTERVAL_MS = 5000
+	const OFFLINE_MIN_BATCH_REQUESTS = 200
+	let offlineAwaitingEnd = false
+	let offlineBatchRequests = 0
+	let offlineBatchLimit = OFFLINE_MIN_BATCH_REQUESTS
+	let offlineBatchTimer: NodeJS.Timeout | undefined
+	let offlineBatchInFlight = false
+
+	const requestOfflineBatch = async () => {
+		if (offlineBatchInFlight) {
+			return
+		}
+
+		offlineBatchInFlight = true
+		offlineBatchRequests++
+		try {
+			await sendNode({
+				tag: 'ib',
+				attrs: {},
+				content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
+			})
+		} finally {
+			offlineBatchInFlight = false
+		}
+	}
+
+	const stopOfflineBatchTimer = () => {
+		offlineAwaitingEnd = false
+		if (offlineBatchTimer) {
+			clearTimeout(offlineBatchTimer)
+			offlineBatchTimer = undefined
+		}
+	}
+
+	const scheduleOfflineBatch = () => {
+		if (!offlineAwaitingEnd) {
+			return
+		}
+
+		if (offlineBatchTimer) {
+			clearTimeout(offlineBatchTimer)
+		}
+
+		offlineBatchTimer = setTimeout(() => {
+			offlineBatchTimer = undefined
+			if (!offlineAwaitingEnd || !ws.isOpen) {
+				return
+			}
+
+			if (offlineBatchRequests >= offlineBatchLimit) {
+				logger.warn(
+					{ requests: offlineBatchRequests },
+					'offline queue still open after max batch requests, reconnecting'
+				)
+				stopOfflineBatchTimer()
+				// end() drops the event buffer without flushing; already-acked events would be lost
+				ev.flush()
+				void end(new Boom('Offline queue not drained', { statusCode: DisconnectReason.connectionClosed }))
+				return
+			}
+
+			logger.info({ request: offlineBatchRequests + 1 }, 'offline queue still open, requesting next offline batch')
+			scheduleOfflineBatch()
+			requestOfflineBatch().catch(err => logger.warn({ err }, 'failed to request next offline batch'))
+		}, OFFLINE_BATCH_INTERVAL_MS)
+	}
+
+	// end() removes the 'close' listeners before closing, so cleanup goes through the end handlers
+	socketEndHandlers.push(() => stopOfflineBatchTimer())
+
 	ws.on('CB:ib,,offline_preview', async (node: BinaryNode) => {
-		logger.info('offline preview received', JSON.stringify(node))
-		await sendNode({
-			tag: 'ib',
-			attrs: {},
-			content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
-		})
+		const preview = getBinaryNodeChild(node, 'offline_preview')?.attrs
+		logger.info({ preview }, 'offline preview received')
+		const total = Number(preview?.count)
+		offlineBatchLimit = Math.max(offlineBatchLimit, Number.isFinite(total) ? Math.ceil(total / 50) + 20 : 0)
+		if (offlineAwaitingEnd) {
+			return
+		}
+
+		offlineAwaitingEnd = true
+		scheduleOfflineBatch()
+		try {
+			await requestOfflineBatch()
+		} catch (err) {
+			logger.warn({ err }, 'failed to request offline batch')
+		}
 	})
 
 	ws.on('CB:ib,,edge_routing', (node: BinaryNode) => {
@@ -1051,6 +1133,7 @@ export const makeSocket = (config: SocketConfig) => {
 		const offlineNotifs = +(child?.attrs.count || 0)
 
 		logger.info(`handled ${offlineNotifs} offline messages/notifications`)
+		stopOfflineBatchTimer()
 		if (didStartBuffer) {
 			ev.flush()
 			logger.trace('flushed events for initial buffer')
