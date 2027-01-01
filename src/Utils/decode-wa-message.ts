@@ -5,6 +5,7 @@ import type { SignalRepositoryWithLIDStore } from '../Types/Signal'
 import {
 	areJidsSameUser,
 	type BinaryNode,
+	getBinaryNodeChild,
 	isHostedLidUser,
 	isHostedPnUser,
 	isJidBroadcast,
@@ -13,7 +14,8 @@ import {
 	isJidNewsletter,
 	isJidStatusBroadcast,
 	isLidUser,
-	isPnUser
+	isPnUser,
+	jidNormalizedUser
 	//	transferDevice
 } from '../WABinary'
 import { unpadRandomMax16 } from './generics'
@@ -135,6 +137,21 @@ export const extractAddressingContext = (stanza: BinaryNode) => {
 }
 
 /**
+ * A business's AI agent writes from a shared `@bot` JID (`<bot biz_bot='1'>`);
+ * `<meta target_chat_jid>` names the business chat the message belongs to.
+ */
+const getBizBotChat = (stanza: BinaryNode, isOwn: (jid: string) => boolean) => {
+	if (!isJidMetaAI(stanza.attrs.from) || getBinaryNodeChild(stanza, 'bot')?.attrs.biz_bot !== '1') {
+		return undefined
+	}
+
+	const meta = getBinaryNodeChild(stanza, 'meta')?.attrs
+	const chat = meta?.target_chat_jid_lid || meta?.target_chat_jid
+	// our own business's agent writes in the customer's chat: not a message from that customer
+	return chat && !(meta?.from && isOwn(meta.from)) ? jidNormalizedUser(chat) : undefined
+}
+
+/**
  * Decode the received node as a message.
  * @note this will only parse the message, not decrypt it
  */
@@ -157,10 +174,13 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 		throw new Boom('Invalid message stanza: missing from attribute', { data: stanza })
 	}
 
-	const addressingContext = extractAddressingContext(stanza)
-
 	const isMe = (jid: string) => areJidsSameUser(jid, meId)
 	const isMeLid = (jid: string) => areJidsSameUser(jid, meLid)
+
+	const bizBotChat = getBizBotChat(stanza, jid => isMe(jid) || isMeLid(jid))
+	const addressingContext = extractAddressingContext(
+		bizBotChat ? { ...stanza, attrs: { ...stanza.attrs, from: bizBotChat } } : stanza
+	)
 
 	if (isPnUser(from) || isLidUser(from) || isHostedLidUser(from) || isHostedPnUser(from)) {
 		if (recipient && !isJidMetaAI(recipient)) {
@@ -185,6 +205,10 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 		}
 
 		msgType = 'chat'
+		author = from
+	} else if (bizBotChat) {
+		msgType = 'chat'
+		chatId = bizBotChat
 		author = from
 	} else if (isJidGroup(from)) {
 		if (!participant) {

@@ -407,6 +407,8 @@ export function makeLibSignalRepository(
 	return repository
 }
 
+const BOT_ADDRESS_DOMAIN = 'bot'
+
 const jidToSignalProtocolAddress = (jid: string): libsignal.ProtocolAddress => {
 	const decoded = jidDecode(jid)!
 	const { user, device, server, domainType } = decoded
@@ -417,7 +419,9 @@ const jidToSignalProtocolAddress = (jid: string): libsignal.ProtocolAddress => {
 		)
 	}
 
-	const signalUser = domainType !== WAJIDDomains.WHATSAPP ? `${user}_${domainType}` : user
+	// a bot id isn't a phone number: its own domain keeps it from being looked up as one
+	const domain = server === 'bot' ? BOT_ADDRESS_DOMAIN : domainType
+	const signalUser = domain !== WAJIDDomains.WHATSAPP ? `${user}_${domain}` : user
 	const finalDevice = device || 0
 
 	if (device === 99 && decoded.server !== 'hosted' && decoded.server !== 'hosted.lid') {
@@ -444,6 +448,8 @@ function signalStorage(
 		if (id.includes('.')) {
 			const [deviceId, device] = id.split('.')
 			const [user, domainType_] = deviceId!.split('_')
+			if (domainType_ === BOT_ADDRESS_DOMAIN) return id
+
 			const domainType = parseInt(domainType_ || '0')
 
 			if (domainType === WAJIDDomains.LID || domainType === WAJIDDomains.HOSTED_LID) return id

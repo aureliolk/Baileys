@@ -77,6 +77,7 @@ import {
 	getBinaryNodeChildString,
 	getBinaryNodeChildUInt,
 	isJidGroup,
+	isJidMetaAI,
 	isJidNewsletter,
 	isJidStatusBroadcast,
 	isLidUser,
@@ -1764,7 +1765,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 						acked = true
 						const receiptClass = node.tag === 'status' ? 'status' : undefined
-						await sendReceipt(msg.key.remoteJid!, participant!, [msg.key.id!], type, receiptClass)
+						// a business AI agent's message is filed in the business chat, but its receipt goes to the bot
+						const receiptJid = isJidMetaAI(node.attrs.from) ? node.attrs.from! : msg.key.remoteJid!
+						await sendReceipt(receiptJid, participant!, [msg.key.id!], type, receiptClass)
 
 						// send ack for history message
 						const isAnyHistoryMsg = getHistoryMsg(msg.message!)
